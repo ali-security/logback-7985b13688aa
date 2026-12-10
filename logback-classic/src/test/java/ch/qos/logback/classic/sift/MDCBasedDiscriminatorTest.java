@@ -18,6 +18,8 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.LoggingEvent;
 import ch.qos.logback.classic.util.LogbackMDCAdapter;
+import ch.qos.logback.core.status.Status;
+import ch.qos.logback.core.status.testUtil.StatusChecker;
 import ch.qos.logback.core.testUtil.RandomUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,6 +29,7 @@ import org.slf4j.MDC;
 import java.util.HashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -114,7 +117,7 @@ public class MDCBasedDiscriminatorTest {
      * default value, since a literal dot of the file name template next to the
      * value, as in ".${key}", turns "./x" into "../x". Characters up to ' '
      * count as spaces, since logback-core trims them from the file name. A single
-     * dot inside the value is returned unchanged.
+     * dot inside a value without path separators is returned unchanged.
      */
     @Test
     public void singleDotFirstOrLastSegmentYieldsDefaultValue() {
@@ -125,7 +128,7 @@ public class MDCBasedDiscriminatorTest {
             assertEquals(DEFAULT_VAL, discriminatingValue(), dotSegment);
         }
 
-        String[] innerDotValues = { "x/./y", ".x", "x.", "x/.y/z", "x./y" };
+        String[] innerDotValues = { ".x", "x.", "x.y" };
         for (String innerDot : innerDotValues) {
             logbackMDCAdapter.put(key, innerDot);
             assertEquals(innerDot, discriminatingValue(), innerDot);
@@ -146,17 +149,154 @@ public class MDCBasedDiscriminatorTest {
     }
 
     /**
-     * Values which stay within the directory, including ones with inner path
-     * separators or dots, are returned unchanged.
+     * Values which stay within the directory, including ones with single dots,
+     * are returned unchanged.
      */
     @Test
     public void inBoundsValuesAreReturnedUnchanged() {
-        String[] inBoundsValues = { value, "tenantA/user1", "tenantA\\user1", "a.b", ".hidden", "trailing.",
-                "x/./y", "a..b", "user@example.com", "a,b", "(id)", "tenant:1", "c:x", "u:123", "", "a".repeat(200) };
+        String[] inBoundsValues = { value, "a.b", ".hidden", "trailing.", "tenant:1", "c:x", "u:123",
+                "a".repeat(64) };
         for (String inBounds : inBoundsValues) {
             logbackMDCAdapter.put(key, inBounds);
             assertEquals(inBounds, discriminatingValue(), inBounds);
         }
+    }
+
+    /**
+     * Inner path separators, which the CVE-2026-19880 fix still allowed, are
+     * rejected as well, as are values which could inject email recipients or
+     * widen a regex built from them.
+     */
+    @Test
+    public void innerPathSeparatorEmailAndRegexValuesYieldDefaultValue() {
+        String[] rejectedValues = { "tenantA/user1", "tenantA\\user1", "x/./y", "a..b", "user@example.com",
+                "attacker@evil.com", "a,b", "victim@example.com,attacker@evil.com", "a*b", "a+b", "a?b", "(id)",
+                "a|b", "[ab]", "%d{yyyy}", "${key}", "" };
+        for (String rejected : rejectedValues) {
+            logbackMDCAdapter.put(key, rejected);
+            assertEquals(DEFAULT_VAL, discriminatingValue(), rejected);
+        }
+    }
+
+    /**
+     * When a value is rejected, a WARN is emitted, but only through the
+     * invocation gate: one warning is allowed, then a 10-minute lull suppresses
+     * further ones.
+     */
+    @Test
+    public void rejectionWarnIsGatedByInvocationGate() {
+        final String mdcWithPathChars = "a/b\\" + value;
+        final String warnSnippet = "MDC value \\[.*\\] contains forbidden characters";
+        // Matches the gate configured on MDCBasedDiscriminator (one warning, 10-minute lull).
+        final int batchSize = 1;
+        final long lullMillis = MDCBasedDiscriminator.WARNING_INTERVAL.getMilliseconds();
+        final long t0 = 1_000L;
+
+        logbackMDCAdapter.put(key, mdcWithPathChars);
+        StatusChecker statusChecker = new StatusChecker(loggerContext);
+
+        for (int i = 0; i < batchSize; i++) {
+            assertEquals(DEFAULT_VAL, discriminatingValueAt(t0));
+        }
+        assertEquals(batchSize, statusChecker.matchCount(warnSnippet));
+        statusChecker.assertContainsMatch(Status.WARN, warnSnippet);
+
+        // Still within the lull: further rejections must not emit more warnings.
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(t0));
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(t0 + lullMillis - 1));
+        assertEquals(batchSize, statusChecker.matchCount(warnSnippet));
+
+        // After the lull, warnings are allowed again.
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(t0 + lullMillis));
+        assertEquals(batchSize + 1, statusChecker.matchCount(warnSnippet));
+    }
+
+    /**
+     * Clean MDC values, including ones with single dots, are returned unchanged
+     * and no status warning should be produced.
+     */
+    @Test
+    public void noWarnWhenMdcValueIsClean() {
+        StatusChecker statusChecker = new StatusChecker(loggerContext);
+        String[] cleanValues = { value, "a.b", "host.example.com", "192.168.0.1", ".hidden", "trailing." };
+        for (String clean : cleanValues) {
+            logbackMDCAdapter.put(key, clean);
+            assertEquals(clean, discriminatingValueAt(1_000L));
+        }
+        statusChecker.assertIsWarningOrErrorFree();
+    }
+
+    /**
+     * MDC values containing any of the characters in
+     * {@link MDCBasedDiscriminator#FORBIDDEN_CHARACTERS}, at any position, or the
+     * sequence '..' are rejected and the default value is returned instead.
+     */
+    @Test
+    public void forbiddenCharactersYieldDefaultValue() {
+        String[] forbiddenValues = { "..", "...", "a..b", "..a", "a..", "../" + value, "..${file.separator}" + value,
+                "${file.separator}", "a/b.c", "a.\\.b" };
+        for (String forbidden : forbiddenValues) {
+            logbackMDCAdapter.put(key, forbidden);
+            assertEquals(DEFAULT_VAL, discriminatingValueAt(1_000L), forbidden);
+        }
+
+        for (char c : MDCBasedDiscriminator.FORBIDDEN_CHARACTERS.toCharArray()) {
+            for (String forbidden : new String[] { c + "a", "a" + c + "b", "a" + c }) {
+                logbackMDCAdapter.put(key, forbidden);
+                assertEquals(DEFAULT_VAL, discriminatingValueAt(1_000L), forbidden);
+            }
+        }
+    }
+
+    @Test
+    public void emptyValueYieldsDefaultValue() {
+        StatusChecker statusChecker = new StatusChecker(loggerContext);
+        logbackMDCAdapter.put(key, "");
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(1_000L));
+        statusChecker.assertContainsMatch(Status.WARN, "MDC value \\[\\] is empty");
+    }
+
+    /**
+     * Values up to 64 characters are accepted, longer ones are rejected with a
+     * warning.
+     */
+    @Test
+    public void overlyLongValueYieldsDefaultValue() {
+        StatusChecker statusChecker = new StatusChecker(loggerContext);
+        String maxLengthValue = "a".repeat(64);
+        logbackMDCAdapter.put(key, maxLengthValue);
+        assertEquals(maxLengthValue, discriminatingValueAt(1_000L));
+        statusChecker.assertIsWarningOrErrorFree();
+
+        logbackMDCAdapter.put(key, maxLengthValue + "a");
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(1_000L));
+        statusChecker.assertContainsMatch(Status.WARN, "MDC value of length 65 is longer than the maximum");
+    }
+
+    @Test
+    public void sanitizePathCharactersReturnsNullOnForbiddenCharacters() {
+        assertNull(discriminator.sanitizePathCharacters("..", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("${file.separator}", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("a/b", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("a\\b", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("a,b", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("a@b", 1_000L));
+        assertNull(discriminator.sanitizePathCharacters("a*b", 1_000L));
+        assertEquals("a.b", discriminator.sanitizePathCharacters("a.b", 1_000L));
+    }
+
+    @Test
+    public void rejectedValueEmitsWarning() {
+        StatusChecker statusChecker = new StatusChecker(loggerContext);
+        logbackMDCAdapter.put(key, "..");
+        assertEquals(DEFAULT_VAL, discriminatingValueAt(1_000L));
+        statusChecker.assertContainsMatch(Status.WARN, "MDC value \\[\\.\\.\\] contains forbidden characters");
+    }
+
+    private String discriminatingValueAt(long timestamp) {
+        event = new LoggingEvent("a", logger, Level.DEBUG, "", null, null);
+        event.setTimeStamp(timestamp);
+        return discriminator.getDiscriminatingValue(event);
     }
 
     private String discriminatingValue() {

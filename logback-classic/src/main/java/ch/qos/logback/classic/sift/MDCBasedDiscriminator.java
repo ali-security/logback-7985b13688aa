@@ -15,7 +15,10 @@ package ch.qos.logback.classic.sift;
 
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.sift.AbstractDiscriminator;
+import ch.qos.logback.core.util.Duration;
+import ch.qos.logback.core.util.InvocationGate;
 import ch.qos.logback.core.util.OptionHelper;
+import ch.qos.logback.core.util.SimpleInvocationGate;
 
 import java.util.Map;
 
@@ -31,6 +34,18 @@ import java.util.Map;
  * them, e.g. {@code ../x} or {@code /x}, are rejected and the DefaultValue is
  * returned instead.
  * </p>
+ * <p>
+ * MDC values containing any of the characters {@code /}, {@code \}, {@code $},
+ * <code>{</code>, <code>}</code>, <code>[</code>, <code>]</code>, <code>(</code>,
+ * <code>)</code> , <code>|</code>, <code>?</code>, <code>*</code>, <code>+</code>,
+ * <code>%</code>, <code>,</code>, <code>@</code> or the sequence {@code ..} are rejected,
+ * in which case the default value is returned. This prevents path separators, relative path components,
+ * variable substitutions such as <code>${file.separator}</code>, regex
+ * special characters as well as the anchor character '%' or the ',' and '@' characters from
+ * leaking into file names or email addresses.
+ * </p>
+ *
+ * <p>Moreover, empty MDC values are rejected and the maximum length of an MDC value is limited to 64 characters.</p>
  *
  * @author Ceki G&uuml;lc&uuml;
  */
@@ -41,8 +56,21 @@ public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> 
     private static final char DOT = '.';
     private static final char SPACE = ' ';
 
+    static final String FORBIDDEN_CHARACTERS = "/\\${}[]()|?*+%@,";
+    private static final int MAX_MDC_VALUE = 64;
+
+    static final String EMPTY_VALUE_WARNING = "MDC value [%s] is empty, using default value [%s] instead";
+    static final String REJECTED_VALUE_WARNING = "MDC value [%s] contains forbidden characters, using default value [%s] instead";
+    static final String REJECTED_VALUE_LENGTH_WARNING = "MDC value of length %s is longer than the maximum allowed length of " + MAX_MDC_VALUE + " characters, using default value [%s] instead";
+
+    static final Duration WARNING_INTERVAL = Duration.buildByMinutes(10);
+
     private String key;
     private String defaultValue;
+    /**
+     * Limits how often rejected-value warnings are emitted on the hot path.
+     */
+    private final InvocationGate invocationGate = new SimpleInvocationGate(WARNING_INTERVAL);
 
     /**
      * Return the value associated with an MDC entry designated by the Key property.
@@ -51,7 +79,9 @@ public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> 
      * <p>
      * The value assigned to the DefaultValue property is also returned if the MDC
      * value could point outside the directory of a file name built from it, see
-     * {@link #isSafeDiscriminatingValue(String)}.
+     * {@link #isSafeDiscriminatingValue(String)}, or if it is empty, longer than
+     * 64 characters, or contains any of the characters listed in
+     * {@link #FORBIDDEN_CHARACTERS} or the sequence {@code ..}.
      * </p>
      */
     public String getDiscriminatingValue(ILoggingEvent event) {
@@ -61,11 +91,65 @@ public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> 
             return defaultValue;
         }
         String mdcValue = mdcMap.get(key);
-        if (mdcValue == null || !isSafeDiscriminatingValue(mdcValue)) {
+        if (mdcValue == null) {
+            return defaultValue;
+        }
+        String sanitized = sanitizePathCharacters(mdcValue, event.getTimeStamp());
+        if (sanitized == null || !isSafeDiscriminatingValue(sanitized)) {
             return defaultValue;
         } else {
-            return mdcValue;
+            return sanitized;
         }
+    }
+
+    /**
+     * Returns the value unchanged if it is safe as a file-name segment, and
+     * {@code null} otherwise.
+     * <p>
+     * A value is rejected if it is empty, longer than 64 characters, or contains
+     * any of the characters listed in {@link #FORBIDDEN_CHARACTERS} or the
+     * sequence {@code ..}. A (rate limited) warning is emitted for each rejected
+     * value.
+     * </p>
+     * <p>
+     * Performs a single scan and no allocation.
+     * </p>
+     */
+    String sanitizePathCharacters(String value, long timestamp) {
+        if (value == null) {
+            return null;
+        }
+        final int len = value.length();
+        if (len == 0) {
+            if (!invocationGate.isTooSoon(timestamp)) {
+                addWarn(String.format(EMPTY_VALUE_WARNING, value, defaultValue));
+            }
+            return null;
+        }
+
+        if (len > MAX_MDC_VALUE) {
+            if (!invocationGate.isTooSoon(timestamp)) {
+                addWarn(String.format(REJECTED_VALUE_LENGTH_WARNING, len, defaultValue));
+            }
+            return null;
+        }
+
+        char previous = 0;
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (isForbiddenCharacter(c) || (c == DOT && previous == DOT)) {
+                if (!invocationGate.isTooSoon(timestamp)) {
+                    addWarn(String.format(REJECTED_VALUE_WARNING, value, defaultValue));
+                }
+                return null;
+            }
+            previous = c;
+        }
+        return value;
+    }
+
+    private static boolean isForbiddenCharacter(char c) {
+        return FORBIDDEN_CHARACTERS.indexOf(c) != -1;
     }
 
     /**
